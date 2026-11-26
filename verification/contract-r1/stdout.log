@@ -1,0 +1,3 @@
+FSETSTAT narrowed-to-read status: 0 data: b'ke'
+read-only OPEN+TRUNC packet: 102 data: b''
+read-only OPEN+CREAT packet: 102 exists: True

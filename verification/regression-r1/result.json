@@ -1,0 +1,26 @@
+{
+  "time": "2026-11-27T06:22:53+08:00",
+  "argv": [
+    "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\runtime-tasks\\sftp-request-rights-prep-20261127\\env\\Scripts\\python.exe",
+    "-B",
+    "-m",
+    "pytest",
+    "-q",
+    "tests/test_sftp_request_rights.py",
+    "-o",
+    "addopts=",
+    "--disable-socket",
+    "--allow-hosts=127.0.0.1,::1",
+    "--basetemp",
+    "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\regression-r1\\tmp\\pytest",
+    "-o",
+    "cache_dir=D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\regression-r1\\tmp\\cache"
+  ],
+  "cwd": "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\replay-source",
+  "exit_code": 0,
+  "seconds": 8.26726484298706,
+  "source_manifest_sha256": "e4969a51796b7d5f48f67eedcc605c496b8e83aebd7ccb9326b6baf557914fce",
+  "stdout_sha256": "6c686d7d0049674618a4717c43d45cba9d2c05dad1478cb433ee27839f32db77",
+  "stderr_sha256": "55e045c11063a1ca491065e08b8c3d541425fdd41a9fa9c3963b9a74e8ccd670",
+  "no_external_ssh": true
+}

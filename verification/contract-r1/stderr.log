@@ -1,0 +1,56 @@
+test_boolean_deny_fsetstat_has_no_side_effect (__main__.Contract.test_boolean_deny_fsetstat_has_no_side_effect) ... ok
+test_narrowed_rights_deny_fsetstat (__main__.Contract.test_narrowed_rights_deny_fsetstat) ... FAIL
+test_narrowed_rights_deny_write (__main__.Contract.test_narrowed_rights_deny_write) ... ok
+test_read_existing_with_read_grant (__main__.Contract.test_read_existing_with_read_grant) ... ok
+test_read_grant_does_not_allow_truncate (__main__.Contract.test_read_grant_does_not_allow_truncate) ... FAIL
+test_read_grant_does_not_create_file (__main__.Contract.test_read_grant_does_not_create_file) ... FAIL
+
+======================================================================
+FAIL: test_narrowed_rights_deny_fsetstat (__main__.Contract.test_narrowed_rights_deny_fsetstat)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\asyncio\runners.py", line 127, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\asyncio\base_events.py", line 719, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "D:\hc\userFeedback\cache\execution-security30-20261125-r1\evaluation\uid12427-today-r1\contract_checks.py", line 36, in test_narrowed_rights_deny_fsetstat
+    self.assertEqual(fx._status(response),FX_PERMISSION_DENIED);self.assertEqual(self.server.counts.get('fsetstat',0),0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 != 3
+
+======================================================================
+FAIL: test_read_grant_does_not_allow_truncate (__main__.Contract.test_read_grant_does_not_allow_truncate)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\asyncio\runners.py", line 127, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\asyncio\base_events.py", line 719, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "D:\hc\userFeedback\cache\execution-security30-20261125-r1\evaluation\uid12427-today-r1\contract_checks.py", line 41, in test_read_grant_does_not_allow_truncate
+    self.assertNotEqual(response[0],FXP_HANDLE);self.assertEqual(self.server.files[b'file'].data,b'keep-data')
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 102 == 102
+
+======================================================================
+FAIL: test_read_grant_does_not_create_file (__main__.Contract.test_read_grant_does_not_create_file)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\asyncio\runners.py", line 127, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\asyncio\base_events.py", line 719, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "D:\hc\userFeedback\cache\execution-security30-20261125-r1\evaluation\uid12427-today-r1\contract_checks.py", line 46, in test_read_grant_does_not_create_file
+    self.assertNotEqual(response[0],FXP_HANDLE);self.assertNotIn(b'new-file',self.server.files)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 102 == 102
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.081s
+
+FAILED (failures=3)

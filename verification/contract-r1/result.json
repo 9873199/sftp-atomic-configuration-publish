@@ -1,0 +1,15 @@
+{
+  "time": "2026-11-27T06:23:01+08:00",
+  "argv": [
+    "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\runtime-tasks\\sftp-request-rights-prep-20261127\\env\\Scripts\\python.exe",
+    "-B",
+    "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\contract_checks.py"
+  ],
+  "cwd": "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1",
+  "exit_code": 1,
+  "seconds": 2.973004102706909,
+  "source_manifest_sha256": "e4969a51796b7d5f48f67eedcc605c496b8e83aebd7ccb9326b6baf557914fce",
+  "stdout_sha256": "77ce21528f37ce4f6a049cd43a33a0019f6f1850fb3f59c23eb71add40f3d8f0",
+  "stderr_sha256": "3d7aa56efecee99dba864276dcb5c68580a35c04da67615929baab86fd3bfd00",
+  "no_external_ssh": true
+}

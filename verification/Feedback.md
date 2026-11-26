@@ -1,0 +1,1 @@
+把授权回调返回的权限缩成只读后，WRITE会拒绝，但FSETSTAT仍能把原文件截短；只读授权也能通过带CREAT或TRUNC的OPEN，实际创建或清空文件。_authorize里的attributes_optional分支跳过了这些权限检查。新增test_sftp_request_rights.py只用False测试撤销，没覆盖返回较小权限集合的情况。请求授权和句柄检查已经接上，但这些修改文件的入口还要按当前授予的具体权限拦住。

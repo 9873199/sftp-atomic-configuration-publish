@@ -1,0 +1,250 @@
+{
+  "uid": 12427,
+  "score": 3,
+  "feedback": "把授权回调返回的权限缩成只读后，WRITE会拒绝，但FSETSTAT仍能把原文件截短；只读授权也能通过带CREAT或TRUNC的OPEN，实际创建或清空文件。_authorize里的attributes_optional分支跳过了这些权限检查。新增test_sftp_request_rights.py只用False测试撤销，没覆盖返回较小权限集合的情况。请求授权和句柄检查已经接上，但这些修改文件的入口还要按当前授予的具体权限拦住。",
+  "native_sha256": "c28027dc9f3136e87df27062e94bfda0e7edc6b012ee247508e723304b5bd32b",
+  "regression": [
+    {
+      "time": "2026-11-27T06:22:53+08:00",
+      "argv": [
+        "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\runtime-tasks\\sftp-request-rights-prep-20261127\\env\\Scripts\\python.exe",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/test_sftp_request_rights.py",
+        "-o",
+        "addopts=",
+        "--disable-socket",
+        "--allow-hosts=127.0.0.1,::1",
+        "--basetemp",
+        "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\regression-r1\\tmp\\pytest",
+        "-o",
+        "cache_dir=D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\regression-r1\\tmp\\cache"
+      ],
+      "cwd": "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\replay-source",
+      "exit_code": 0,
+      "seconds": 8.26726484298706,
+      "source_manifest_sha256": "e4969a51796b7d5f48f67eedcc605c496b8e83aebd7ccb9326b6baf557914fce",
+      "stdout_sha256": "6c686d7d0049674618a4717c43d45cba9d2c05dad1478cb433ee27839f32db77",
+      "stderr_sha256": "55e045c11063a1ca491065e08b8c3d541425fdd41a9fa9c3963b9a74e8ccd670",
+      "no_external_ssh": true
+    },
+    {
+      "time": "2026-11-27T06:23:56+08:00",
+      "argv": [
+        "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\runtime-tasks\\sftp-request-rights-prep-20261127\\env\\Scripts\\python.exe",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/test_sftp.py::_TestSFTPAttrs",
+        "tests/test_packet.py",
+        "-o",
+        "addopts=",
+        "-o",
+        "asyncio_default_fixture_loop_scope=function",
+        "-o",
+        "cache_dir=D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\regression-r2\\tmp\\cache",
+        "--basetemp",
+        "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\regression-r2\\tmp\\pytest",
+        "--disable-socket",
+        "--allow-hosts=127.0.0.1,::1"
+      ],
+      "cwd": "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\replay-source",
+      "exit_code": 0,
+      "seconds": 6.673157453536987,
+      "source_manifest_sha256": "e4969a51796b7d5f48f67eedcc605c496b8e83aebd7ccb9326b6baf557914fce"
+    }
+  ],
+  "independent": {
+    "time": "2026-11-27T06:23:01+08:00",
+    "argv": [
+      "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\runtime-tasks\\sftp-request-rights-prep-20261127\\env\\Scripts\\python.exe",
+      "-B",
+      "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1\\contract_checks.py"
+    ],
+    "cwd": "D:\\hc\\userFeedback\\cache\\execution-security30-20261125-r1\\evaluation\\uid12427-today-r1",
+    "exit_code": 1,
+    "seconds": 2.973004102706909,
+    "source_manifest_sha256": "e4969a51796b7d5f48f67eedcc605c496b8e83aebd7ccb9326b6baf557914fce",
+    "stdout_sha256": "77ce21528f37ce4f6a049cd43a33a0019f6f1850fb3f59c23eb71add40f3d8f0",
+    "stderr_sha256": "3d7aa56efecee99dba864276dcb5c68580a35c04da67615929baab86fd3bfd00",
+    "no_external_ssh": true
+  },
+  "facts": [
+    {
+      "file": "asyncssh/sftp.py",
+      "function": "_authorize",
+      "lines": [
+        7110,
+        7172
+      ],
+      "observation": "attributes_optional open branch replaces required_rights with empty set; FSETSTAT removes write_attributes from required rights."
+    },
+    {
+      "file": "asyncssh/sftp.py",
+      "function": "_process_fsetstat",
+      "observation": "Calls _run_handle_authorized with attributes_optional=True and prior handle fallback rights."
+    },
+    {
+      "file": "tests/test_sftp_request_rights.py",
+      "line": 718,
+      "function": "test_fsetstat_after_revocation_is_denied",
+      "observation": "Boolean denial does not exercise subset-of-rights authorization result."
+    }
+  ],
+  "observable_actions": [
+    {
+      "native_line": 374,
+      "command": "python -m pytest -q tests/test_sftp.py::_TestSFTPAttrs -o addopts="
+    },
+    {
+      "native_line": 375,
+      "command": "python -m pytest -q tests/test_sftp.py -o addopts= -x"
+    },
+    {
+      "native_line": 411,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts= -x"
+    },
+    {
+      "native_line": 422,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts= -x"
+    },
+    {
+      "native_line": 433,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts= -x"
+    },
+    {
+      "native_line": 438,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py::_TestSFTPRequestRights::test_copy_data_rechecks_each_write_chunk -o addopts= -vv"
+    },
+    {
+      "native_line": 439,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py::_TestSFTPRequestRights::test_late_approval_after_revocation_is_denied -o addopts= -vv"
+    },
+    {
+      "native_line": 445,
+      "command": "@'\nimport asyncio\nfrom unittest.mock import patch\nfrom tests.test_sftp_request_rights import *\nfrom asyncssh.packet import String,UInt64,SSHPacket\nfrom asyncssh.constants import FXP_WRITE,FXP_EXTENDED,FXF_WRITE,FXF_CREAT,FXF_TRUNC\n\nasync def main():\n    policy=_Policy(); authorizer=SFTPRequestAuthorizer(policy.authorize)\n    server=_MemoryServer(authorizer); handler=_CaptureHandler(server)\n    async def proc(pt,payload):\n        await handler._process_packet(pt,0,payload); return handler.responses.pop()\n    r=await proc(FXP_OPEN,_open_packet(b'src',FXF_WRITE|FXF_CREAT|FXF_TRUNC)); print('open1',r[0],server.counts)\n    r=await proc(FXP_OPEN,_open_packet(b'dst',FXF_WRITE|FXF_CREAT|FXF_TRUNC)); print('open2',r[0],server.counts)\n    src=_handle(r) if False else None\n    # get handles properly\n    # redo\n    handles=[]\n    for p in (b'src',b'dst'):\n        r=await proc(FXP_OPEN,_open_packet(p,FXF_WRITE|FXF_CREAT|FXF_TRUNC)); handles.append(_handle(r))\n    src,dst=handles\n    server.files[b'src'].data=bytearray(b'abcde')\n    policy.blocked.add('copy-write'); policy.block_after['copy-write']=1; policy.release.clear()\n    payload=SSHPacket(String(b'copy-data')+String(src)+UInt64(0)+UInt64(0)+String(dst)+UInt64(0))\n    with patch('asyncssh.sftp._COPY_DATA_BLOCK_SIZE',2):\n        task=asyncio.create_task(proc(FXP_EXTENDED,payload))\n        try:\n            await asyncio.wait_for(policy.entered.wait(),2)\n            print('entered',server.counts,[c.operation for c in policy.calls])\n        except Exception as e:\n            print('wait entered failed',e,server.counts,[c.operation for c in policy.calls])\n        print('revoking')\n        try:\n            await asyncio.wait_for(authorizer.revoke(),2)\n            print('revoked')\n        except Exception as e:\n            print('revoke failed',e)\n        policy.release.set()\n        try:\n            r=await asyncio.wait_for(task,2); print('done',r[0],server.counts, bytes(server.files[b'dst'].data),[c.operation for c in policy.calls])\n        except Exception as e: print('task failed',type(e),e,server.counts)\nasyncio.run(main())\n'@ | python -"
+    },
+    {
+      "native_line": 450,
+      "command": "@'\nimport asyncio\nfrom unittest.mock import patch\nimport tests.test_sftp_request_rights as t\nfrom asyncssh.packet import String,UInt64,SSHPacket\nfrom asyncssh.constants import FXP_WRITE,FXP_EXTENDED,FXF_WRITE,FXF_CREAT,FXF_TRUNC\n\nasync def main():\n    policy=t._Policy(); authorizer=t.SFTPRequestAuthorizer(policy.authorize)\n    server=t._MemoryServer(authorizer); handler=t._CaptureHandler(server)\n    async def proc(pt,payload):\n        await handler._process_packet(pt,0,payload); return handler.responses.pop()\n    handles=[]\n    for p in (b'src',b'dst'):\n        r=await proc(t.FXP_OPEN,t._open_packet(p,FXF_WRITE|FXF_CREAT|FXF_TRUNC)); handles.append(t._handle(r))\n    src,dst=handles\n    server.files[b'src'].data=bytearray(b'abcde')\n    policy.blocked.add('copy-write'); policy.block_after['copy-write']=1; policy.release.clear()\n    payload=SSHPacket(String(b'copy-data')+String(src)+UInt64(0)+UInt64(0)+String(dst)+UInt64(0))\n    with patch('asyncssh.sftp._COPY_DATA_BLOCK_SIZE',2):\n        task=asyncio.create_task(proc(FXP_EXTENDED,payload))\n        try:\n            await asyncio.wait_for(policy.entered.wait(),2)\n            print('entered',server.counts,[c.operation for c in policy.calls])\n        except Exception as e:\n            print('wait entered failed',e,server.counts,[c.operation for c in policy.calls])\n        print('revoking')\n        try:\n            await asyncio.wait_for(authorizer.revoke(),2)\n            print('revoked')\n        except Exception as e:\n            print('revoke failed',type(e),e)\n        policy.release.set()\n        try:\n            r=await asyncio.wait_for(task,2); print('done',r[0],server.counts, bytes(server.files[b'dst'].data),[c.operation for c in policy.calls])\n        except Exception as e: print('task failed',type(e),e,server.counts)\nasyncio.run(main())\n'@ | python -"
+    },
+    {
+      "native_line": 461,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py::_TestSFTPRequestRights::test_copy_data_rechecks_each_write_chunk -o addopts= -vv"
+    },
+    {
+      "native_line": 466,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 483,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 494,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 499,
+      "command": "python -m pytest -q tests/test_sftp.py -o addopts= --ignore-glob=*none*"
+    },
+    {
+      "native_line": 546,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 662,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py tests/test_sftp.py -o addopts= -k \"not symlink and not sparse\""
+    },
+    {
+      "native_line": 663,
+      "command": "python -m pytest -q tests/test_packet.py tests/test_logging.py -o addopts="
+    },
+    {
+      "native_line": 704,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 758,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 781,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 798,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 825,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 860,
+      "command": "python -m py_compile asyncssh/sftp.py asyncssh/__init__.py tests/test_sftp_request_rights.py; python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 891,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 902,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py tests/test_sftp.py -o addopts= -k \"not link_loop and not symlink and not sparse\""
+    },
+    {
+      "native_line": 927,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 957,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 975,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py tests/test_logging.py -o addopts="
+    },
+    {
+      "native_line": 991,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 1010,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 1033,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 1046,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 1063,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 1075,
+      "command": "python -m pytest -q tests/test_sftp.py::_TestSFTP::test_zero_limits -o addopts="
+    },
+    {
+      "native_line": 1086,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts=; python -m py_compile asyncssh/sftp.py"
+    },
+    {
+      "native_line": 1114,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py -o addopts="
+    },
+    {
+      "native_line": 1123,
+      "command": "python -m pytest -q tests/test_sftp_request_rights.py tests/test_sftp.py -o addopts= -k \"not link_loop and not symlink and not sparse\""
+    }
+  ],
+  "reviewer": "Codex AI-assisted",
+  "not_owner_qc": true,
+  "frozen_commit": "7bde527e1a738f5e0fa1b9ecce2238d22a42b3e2"
+}

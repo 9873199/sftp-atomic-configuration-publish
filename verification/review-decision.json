@@ -1,0 +1,10 @@
+{
+  "time": "2026-11-27T06:24:25+08:00",
+  "uid": 12427,
+  "score": 3,
+  "language": "Python / AsyncSSH",
+  "reviewer": "Codex AI-assisted",
+  "reason": "Current rights narrowed to read still permit FSETSTAT and OPEN create/truncate side effects.",
+  "scope": "18 new tests passed; original attribute/packet scope: 4 passed and 102 subtests passed. Six independent memory/raw-packet cases: 3 passed, 3 failed. No external SSH. Model-reported 522 full SFTP passes not independently reproduced; no disk exhaustion or symlink permissions failures were scored.",
+  "no_product_edits": true
+}
