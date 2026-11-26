@@ -6,6 +6,12 @@ Change Log
 Release 2.24.1 (3 Oct 2026)
 ---------------------------
 
+* Added an optional :class:`SFTPRequestAuthorizer` on the SFTP server side,
+  allowing each parsed request to be authorized against the current policy.
+  Open handles retain their approval source and maximum rights, and handle
+  operations, directory pagination, two-path operations, and copy-data
+  chunks are checked again as policy generations change.
+
 * Fixed a potential "short read/write" issue in SFTP, potentially
   requiring multiple calls to successfully read or write all the data
   an application requests. Thanks go to Landon Peng for reporting

@@ -1196,6 +1196,17 @@ SFTP Support
    .. automethod:: reverse_map_path
    ================================== =
 
+   ========================= =============================================
+   Request authorization     Optional checks for every parsed SFTP request
+   ========================= =============================================
+   .. autoattribute:: request_authorizer
+   .. autoattribute:: policy_generation
+   .. automethod:: set_request_authorizer
+   .. automethod:: authorize_request
+   .. automethod:: revoke_authorization
+   .. automethod:: wait_authorization_idle
+   ========================= =============================================
+
    ============================ =
    File access methods
    ============================ =
@@ -1240,6 +1251,12 @@ SFTP Support
    ===================== =
    .. automethod:: exit
    ===================== =
+
+.. autoclass:: SFTPRequest
+
+.. autoclass:: SFTPAuthorization
+
+.. autoclass:: SFTPRequestAuthorizer
 
 .. autoclass:: SFTPAttrs()
 

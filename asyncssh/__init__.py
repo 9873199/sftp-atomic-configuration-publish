@@ -106,6 +106,16 @@ from .sftp import SFTPFileCorrupt, SFTPOwnerInvalid, SFTPGroupInvalid
 from .sftp import SFTPNoMatchingByteRangeLock
 from .sftp import SFTPConnectionLost, SFTPOpUnsupported
 from .sftp import SFTPAttrs, SFTPVFSAttrs, SFTPName, SFTPLimits
+from .sftp import SFTPRequest, SFTPAuthorization, SFTPRequestAuthorizer
+from .sftp import SFTPAuthorizer, SFTPRequestInfo, SFTPAuthorizationRequest
+from .sftp import SFTPAuthorizationResult, SFTPServerAuthorizer
+from .sftp import SFTPRequestAuthorization
+from .sftp import SFTP_RIGHT_READ, SFTP_RIGHT_WRITE, SFTP_RIGHT_APPEND
+from .sftp import SFTP_RIGHT_CREATE, SFTP_RIGHT_TRUNCATE, SFTP_RIGHT_DELETE
+from .sftp import SFTP_RIGHT_LIST, SFTP_RIGHT_STAT, SFTP_RIGHT_SETSTAT
+from .sftp import SFTP_RIGHT_RENAME, SFTP_RIGHT_LINK, SFTP_RIGHT_SYMLINK
+from .sftp import SFTP_RIGHT_READLINK, SFTP_RIGHT_READ_ATTRIBUTES
+from .sftp import SFTP_RIGHT_WRITE_ATTRIBUTES
 from .sftp import SEEK_SET, SEEK_CUR, SEEK_END
 
 from .sshsig import SSHAllowedSigners
@@ -142,6 +152,15 @@ __all__ = [
     'SFTPNoMedia', 'SFTPNoSpaceOnFilesystem', 'SFTPNoSuchFile',
     'SFTPNoSuchPath', 'SFTPNotADirectory', 'SFTPOpUnsupported',
     'SFTPOwnerInvalid', 'SFTPPermissionDenied', 'SFTPQuotaExceeded',
+    'SFTPRequest', 'SFTPAuthorization', 'SFTPRequestAuthorizer',
+    'SFTPAuthorizer', 'SFTPRequestInfo', 'SFTPAuthorizationRequest',
+    'SFTPAuthorizationResult', 'SFTPServerAuthorizer',
+    'SFTPRequestAuthorization', 'SFTP_RIGHT_READ', 'SFTP_RIGHT_WRITE',
+    'SFTP_RIGHT_APPEND', 'SFTP_RIGHT_CREATE', 'SFTP_RIGHT_TRUNCATE',
+    'SFTP_RIGHT_DELETE', 'SFTP_RIGHT_LIST', 'SFTP_RIGHT_STAT',
+    'SFTP_RIGHT_SETSTAT', 'SFTP_RIGHT_RENAME', 'SFTP_RIGHT_LINK',
+    'SFTP_RIGHT_SYMLINK', 'SFTP_RIGHT_READLINK',
+    'SFTP_RIGHT_READ_ATTRIBUTES', 'SFTP_RIGHT_WRITE_ATTRIBUTES',
     'SFTPServer', 'SFTPServerFactory', 'SFTPUnknownPrincipal', 'SFTPVFSAttrs',
     'SFTPWriteProtect', 'SSHAcceptHandler', 'SSHAcceptor', 'SSHAgentClient',
     'SSHAgentKeyPair', 'SSHAuthorizedKeys', 'SSHCertificate', 'SSHClient',

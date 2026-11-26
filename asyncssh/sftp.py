@@ -24,6 +24,7 @@
 
 import asyncio
 from contextlib import aclosing
+from dataclasses import dataclass, field
 import errno
 from fnmatch import fnmatch
 import inspect
@@ -34,11 +35,13 @@ import posixpath
 import stat
 import sys
 import time
+import weakref
 from types import TracebackType
 from typing import TYPE_CHECKING, AnyStr, AsyncGenerator, AsyncIterator
 from typing import Awaitable, Callable
-from typing import Dict, Generic, IO, Iterable, List, Literal, Mapping
-from typing import Optional, Protocol, Sequence, Set, Tuple, Type, TypeVar
+from typing import Dict, FrozenSet, Generic, IO, Iterable, Iterator, List, Literal
+from typing import Mapping, Optional, Protocol, Sequence, Set, Tuple, Type
+from typing import TypeVar
 from typing import Union, cast, overload
 from typing_extensions import Self
 
@@ -171,6 +174,662 @@ SFTPErrorHandler = Union[None, Literal[False], Callable[[Exception], None]]
 SFTPProgressHandler = Optional[Callable[[bytes, bytes, int, int], None]]
 
 _T = TypeVar('_T')
+
+
+SFTP_RIGHT_READ = 'read'
+SFTP_RIGHT_WRITE = 'write'
+SFTP_RIGHT_APPEND = 'append'
+SFTP_RIGHT_CREATE = 'create'
+SFTP_RIGHT_TRUNCATE = 'truncate'
+SFTP_RIGHT_DELETE = 'delete'
+SFTP_RIGHT_LIST = 'list'
+SFTP_RIGHT_STAT = 'stat'
+SFTP_RIGHT_SETSTAT = 'setstat'
+SFTP_RIGHT_RENAME = 'rename'
+SFTP_RIGHT_LINK = 'link'
+SFTP_RIGHT_SYMLINK = 'symlink'
+SFTP_RIGHT_READLINK = 'readlink'
+SFTP_RIGHT_READ_ATTRIBUTES = 'read_attributes'
+SFTP_RIGHT_WRITE_ATTRIBUTES = 'write_attributes'
+
+_right_names = {
+    'read': SFTP_RIGHT_READ,
+    'write': SFTP_RIGHT_WRITE,
+    'append': SFTP_RIGHT_APPEND,
+    'create': SFTP_RIGHT_CREATE,
+    'truncate': SFTP_RIGHT_TRUNCATE,
+    'delete': SFTP_RIGHT_DELETE,
+    'remove': SFTP_RIGHT_DELETE,
+    'list': SFTP_RIGHT_LIST,
+    'readdir': SFTP_RIGHT_LIST,
+    'stat': SFTP_RIGHT_STAT,
+    'lstat': SFTP_RIGHT_STAT,
+    'setstat': SFTP_RIGHT_SETSTAT,
+    'lsetstat': SFTP_RIGHT_SETSTAT,
+    'rename': SFTP_RIGHT_RENAME,
+    'link': SFTP_RIGHT_LINK,
+    'hardlink': SFTP_RIGHT_LINK,
+    'symlink': SFTP_RIGHT_SYMLINK,
+    'readlink': SFTP_RIGHT_READLINK,
+    'read_attributes': SFTP_RIGHT_READ_ATTRIBUTES,
+    'read-attributes': SFTP_RIGHT_READ_ATTRIBUTES,
+    'read_attrs': SFTP_RIGHT_READ_ATTRIBUTES,
+    'write_attributes': SFTP_RIGHT_WRITE_ATTRIBUTES,
+    'write-attributes': SFTP_RIGHT_WRITE_ATTRIBUTES,
+    'write_attrs': SFTP_RIGHT_WRITE_ATTRIBUTES
+}
+
+_right_mask_map = {
+    ACE4_READ_DATA: SFTP_RIGHT_READ,
+    ACE4_WRITE_DATA: SFTP_RIGHT_WRITE,
+    ACE4_APPEND_DATA: SFTP_RIGHT_APPEND,
+    ACE4_READ_ATTRIBUTES: SFTP_RIGHT_READ_ATTRIBUTES,
+    ACE4_WRITE_ATTRIBUTES: SFTP_RIGHT_WRITE_ATTRIBUTES
+}
+
+
+def _normalize_rights(rights: object, *,
+                      default: Optional[FrozenSet[str]] = None) -> \
+        Optional[FrozenSet[str]]:
+    """Normalize a right collection or access mask to a set of names"""
+
+    if rights is None:
+        return default
+    elif isinstance(rights, str):
+        values: Iterable[object] = (rights,)
+    elif isinstance(rights, int):
+        if rights == 1:
+            return frozenset((SFTP_RIGHT_READ,))
+        elif not rights:
+            return frozenset()
+
+        return frozenset(name for mask, name in _right_mask_map.items()
+                         if rights & mask)
+    elif isinstance(rights, Mapping):
+        values = rights.values()
+    else:
+        try:
+            values = iter(rights)
+        except TypeError:
+            return default
+
+    result: Set[str] = set()
+
+    for right in values:
+        if isinstance(right, int):
+            result.update(_normalize_rights(right) or ())
+        elif isinstance(right, bytes):
+            right = right.decode('utf-8', 'backslashreplace')
+
+        if isinstance(right, str):
+            result.add(_right_names.get(right.lower(), right))
+
+    return frozenset(result)
+
+
+def _rights_for_pflags(pflags: int) -> FrozenSet[str]:
+    """Return the rights implied by SFTPv3 open flags"""
+
+    rights: Set[str] = set()
+
+    if pflags & FXF_READ or not pflags & FXF_WRITE:
+        rights.add(SFTP_RIGHT_READ)
+
+    if pflags & FXF_WRITE:
+        rights.add(SFTP_RIGHT_WRITE)
+
+    if pflags & FXF_APPEND:
+        rights.update((SFTP_RIGHT_APPEND, SFTP_RIGHT_WRITE))
+
+    if pflags & FXF_CREAT:
+        rights.add(SFTP_RIGHT_CREATE)
+
+    if pflags & FXF_TRUNC:
+        rights.add(SFTP_RIGHT_TRUNCATE)
+
+    rights.add(SFTP_RIGHT_READ_ATTRIBUTES)
+
+    if pflags & FXF_WRITE:
+        rights.add(SFTP_RIGHT_WRITE_ATTRIBUTES)
+
+    return frozenset(rights)
+
+
+def _rights_for_open56(desired_access: int, flags: int) -> FrozenSet[str]:
+    """Return the rights implied by SFTPv5/v6 open arguments"""
+
+    rights = set(_normalize_rights(desired_access) or ())
+    disposition = flags & FXF_ACCESS_DISPOSITION
+
+    if disposition in (FXF_CREATE_NEW, FXF_OPEN_OR_CREATE,
+                       FXF_CREATE_TRUNCATE):
+        rights.add(SFTP_RIGHT_CREATE)
+
+    if disposition in (FXF_CREATE_TRUNCATE, FXF_TRUNCATE_EXISTING):
+        rights.add(SFTP_RIGHT_TRUNCATE)
+
+    if flags & FXF_APPEND_DATA:
+        rights.update((SFTP_RIGHT_APPEND, SFTP_RIGHT_WRITE))
+
+    if desired_access & ACE4_APPEND_DATA:
+        rights.update((SFTP_RIGHT_APPEND, SFTP_RIGHT_WRITE))
+
+    rights.add(SFTP_RIGHT_READ_ATTRIBUTES)
+
+    if desired_access & ACE4_WRITE_DATA or \
+            desired_access & ACE4_WRITE_ATTRIBUTES:
+        rights.add(SFTP_RIGHT_WRITE_ATTRIBUTES)
+
+    if not rights & {SFTP_RIGHT_READ, SFTP_RIGHT_WRITE,
+                     SFTP_RIGHT_APPEND}:
+        rights.add(SFTP_RIGHT_READ)
+
+    return frozenset(rights)
+
+
+@dataclass
+class SFTPRequest:
+    """A parsed SFTP request presented to a request authorizer
+
+       An authorizer is called with one of these objects after the SFTP
+       packet has been parsed but before the requested filesystem
+       operation is performed. For operations on an open handle, `path`
+       is the canonical path that was approved when the handle was
+       opened, and `file_obj`/`object_id` identify the actual object
+       which the server opened.
+    """
+
+    operation: str
+    session: object = None
+    identity: object = None
+    username: Optional[str] = None
+    path: Optional[bytes] = None
+    original_path: Optional[bytes] = None
+    oldpath: Optional[bytes] = None
+    newpath: Optional[bytes] = None
+    role: Optional[str] = None
+    handle: Optional[bytes] = None
+    handle_token: Optional[int] = None
+    file_obj: object = None
+    object_id: object = None
+    approval_source: object = None
+    rights: FrozenSet[str] = field(default_factory=frozenset)
+    max_rights: FrozenSet[str] = field(default_factory=frozenset)
+    generation: int = 0
+    version: int = 3
+    pkttype: Optional[int] = None
+    flags: int = 0
+    pflags: int = 0
+    desired_access: int = 0
+    attrs: Optional['SFTPAttrs'] = None
+    offset: Optional[int] = None
+    length: Optional[int] = None
+    data_length: Optional[int] = None
+    granted_rights: Optional[FrozenSet[str]] = None
+    server: object = None
+    channel: object = None
+
+    def __post_init__(self) -> None:
+        """Normalize rights after construction"""
+
+        self.rights = _normalize_rights(self.rights) or frozenset()
+        self.max_rights = _normalize_rights(self.max_rights) or frozenset()
+
+    @property
+    def op(self) -> str:
+        """Alias for the operation name"""
+
+        return self.operation
+
+    @property
+    def request_type(self) -> str:
+        """Alias for the operation name"""
+
+        return self.operation
+
+    @property
+    def opcode(self) -> Optional[int]:
+        """Return the wire protocol request type, if available"""
+
+        return self.pkttype
+
+    @property
+    def filename(self) -> Optional[bytes]:
+        """Alias for the canonical path"""
+
+        return self.path
+
+    @property
+    def path_str(self) -> Optional[str]:
+        """Return the canonical path decoded as UTF-8"""
+
+        return self.path.decode('utf-8', 'backslashreplace') \
+            if self.path is not None else None
+
+    @property
+    def user(self) -> Optional[str]:
+        """Alias for the authenticated username"""
+
+        return self.username
+
+    @property
+    def session_identity(self) -> object:
+        """Alias for the session identity"""
+
+        return self.identity
+
+    @property
+    def object(self) -> object:
+        """Alias for the opened file object"""
+
+        return self.file_obj
+
+    @property
+    def source(self) -> object:
+        """Alias for the approval source"""
+
+        return self.approval_source
+
+    @property
+    def permissions(self) -> FrozenSet[str]:
+        """Alias for the requested rights"""
+
+        return self.rights
+
+    @property
+    def max_permissions(self) -> FrozenSet[str]:
+        """Alias for the maximum rights granted on a handle"""
+
+        return self.max_rights
+
+    @property
+    def approval(self) -> object:
+        """Alias for the approval source"""
+
+        return self.approval_source
+
+    @property
+    def paths(self) -> Tuple[Optional[bytes], Optional[bytes]]:
+        """Return the old and new paths for a two-path request"""
+
+        return self.oldpath, self.newpath
+
+    def get(self, name: str, default: object = None) -> object:
+        """Return a request field by name"""
+
+        return getattr(self, name, default)
+
+    def __getitem__(self, name: str) -> object:
+        """Return a request field by name"""
+
+        try:
+            return getattr(self, name)
+        except AttributeError:
+            raise KeyError(name) from None
+
+
+@dataclass
+class SFTPAuthorization:
+    """The result returned from a request authorizer"""
+
+    allowed: bool = True
+    rights: Optional[FrozenSet[str]] = None
+    source: object = None
+    object_id: object = None
+    reason: str = ''
+
+    def __post_init__(self) -> None:
+        """Normalize granted rights"""
+
+        self.rights = _normalize_rights(self.rights)
+
+    def __bool__(self) -> bool:
+        """Allow an authorization result to be used as a boolean"""
+
+        return self.allowed
+
+
+SFTPRequestInfo = SFTPRequest
+SFTPAuthorizationRequest = SFTPRequest
+SFTPAuthorizationResult = SFTPAuthorization
+
+
+class _WaitForIdle:
+    """An awaitable returned when a revocation is requested"""
+
+    def __init__(self, waiter: Callable[[], Awaitable[None]]):
+        self._waiter = waiter
+
+    def __await__(self) -> Iterator[object]:
+        """Wait for active operations to complete"""
+
+        return self._waiter().__await__()
+
+
+class SFTPRequestAuthorizer:
+    """Optional authorizer for parsed SFTP server requests
+
+       A callback can be supplied directly or an object with an
+       `authorize` method can be supplied. The callback receives an
+       :class:`SFTPRequest` and may return a boolean, a collection of
+       granted rights, or an :class:`SFTPAuthorization`.
+
+       Calling :meth:`revoke` advances the policy generation immediately
+       and returns an awaitable which completes when operations which had
+       already entered the filesystem have finished. Requests which were
+       still waiting for an authorization decision are not covered by
+       that wait; they observe the new generation when their callback
+       returns and are denied rather than publishing a late success.
+    """
+
+    def __init__(self, authorizer: object = None, generation: int = 0):
+        self._authorizer = authorizer
+        self._generation = generation
+        self._active = 0
+        self._handlers: Set[object] = set()
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    @property
+    def generation(self) -> int:
+        """The current policy generation"""
+
+        return self._generation
+
+    @generation.setter
+    def generation(self, generation: int) -> None:
+        """Update the policy generation"""
+
+        self._generation = generation
+
+    @property
+    def authorizer(self) -> object:
+        """The callback associated with this authorizer"""
+
+        return self._authorizer
+
+    @authorizer.setter
+    def authorizer(self, authorizer: object) -> None:
+        """Update the authorization callback"""
+
+        self._authorizer = authorizer
+
+    def set_authorizer(self, authorizer: object) -> None:
+        """Update the authorization callback"""
+
+        self._authorizer = authorizer
+
+    def set_generation(self, generation: int) -> None:
+        """Update the policy generation"""
+
+        self._generation = generation
+
+    def register_handler(self, handler: object) -> None:
+        """Register an SFTP handler using this authorizer"""
+
+        self._handlers.add(handler)
+
+    def unregister_handler(self, handler: object) -> None:
+        """Unregister an SFTP handler using this authorizer"""
+
+        self._handlers.discard(handler)
+
+    def operation_started(self) -> None:
+        """Record that an operation has entered the filesystem"""
+
+        self._active += 1
+        self._idle.clear()
+
+    def operation_finished(self) -> None:
+        """Record that a filesystem operation has completed"""
+
+        if self._active:
+            self._active -= 1
+
+        if not self._active:
+            self._idle.set()
+
+    async def wait_idle(self) -> None:
+        """Wait for all operations which entered the filesystem to finish"""
+
+        while self._active:
+            await self._idle.wait()
+
+    def revoke(self) -> _WaitForIdle:
+        """Advance the policy generation and return an idle waiter"""
+
+        self._generation += 1
+
+        if not self._active:
+            self._idle.set()
+
+        return _WaitForIdle(self.wait_idle)
+
+    async def authorize(self, request: SFTPRequest) -> SFTPAuthorization:
+        """Invoke the configured authorization callback"""
+
+        if self._authorizer is None:
+            return SFTPAuthorization()
+
+        return _normalize_authorization(
+            await _call_authorizer(self._authorizer, request), request)
+
+    def __call__(self, request: SFTPRequest) -> Awaitable[SFTPAuthorization]:
+        """Allow the authorizer to be used as an async callback"""
+
+        return self.authorize(request)
+
+
+SFTPAuthorizer = SFTPRequestAuthorizer
+SFTPServerAuthorizer = SFTPRequestAuthorizer
+SFTPRequestAuthorization = SFTPAuthorization
+
+
+def _call_with_request(callback: Callable[..., object],
+                       request: SFTPRequest) -> object:
+    """Call a callback using its declared parameter names"""
+
+    try:
+        parameters = list(inspect.signature(callback).parameters.values())
+    except (TypeError, ValueError):
+        return callback(request)
+
+    positional = [param for param in parameters
+                  if param.kind in (param.POSITIONAL_ONLY,
+                                    param.POSITIONAL_OR_KEYWORD)]
+    keyword = [param for param in parameters
+               if param.kind == param.KEYWORD_ONLY]
+
+    if any(param.kind == param.VAR_POSITIONAL for param in parameters):
+        return callback(request)
+
+    values = {
+        'request': request,
+        'req': request,
+        'operation': request.operation,
+        'op': request.operation,
+        'request_type': request.operation,
+        'session': request.session,
+        'identity': request.identity,
+        'username': request.username,
+        'path': request.path,
+        'filename': request.path,
+        'oldpath': request.oldpath,
+        'newpath': request.newpath,
+        'handle': request.handle,
+        'file_obj': request.file_obj,
+        'object': request.file_obj,
+        'generation': request.generation,
+        'rights': request.rights
+    }
+
+    args = [values.get(param.name, request) for param in positional]
+    kwargs = {param.name: values.get(param.name, request)
+              for param in keyword}
+
+    return callback(*args, **kwargs)
+
+
+async def _call_authorizer(authorizer: object,
+                           request: SFTPRequest) -> object:
+    """Call an authorizer callback or object"""
+
+    callback: Optional[Callable[..., object]] = None
+
+    for name in ('authorize_request', 'authorize', 'check_request', 'check'):
+        candidate = getattr(authorizer, name, None)
+
+        if callable(candidate):
+            callback = candidate
+            break
+
+    if callback is None:
+        if callable(authorizer):
+            callback = cast(Callable[..., object], authorizer)
+        else:
+            raise TypeError('Invalid SFTP request authorizer')
+
+    result = _call_with_request(callback, request)
+
+    if inspect.isawaitable(result):
+        result = await result
+
+    if isinstance(result, BaseException):
+        raise result
+
+    return result
+
+
+def _normalize_authorization(result: object, request: SFTPRequest) -> \
+        SFTPAuthorization:
+    """Normalize an authorizer result"""
+
+    if isinstance(result, SFTPAuthorization):
+        return result
+    elif result is True:
+        return SFTPAuthorization(True, request.rights)
+    elif result is None or result is False:
+        return SFTPAuthorization(False)
+    elif isinstance(result, bool):
+        return SFTPAuthorization(result, request.rights if result else None)
+    elif isinstance(result, int):
+        if not result:
+            return SFTPAuthorization(False)
+
+        rights = _normalize_rights(result)
+
+        return SFTPAuthorization(True, rights)
+    elif isinstance(result, (set, frozenset, list, tuple)):
+        rights = _normalize_rights(result) or frozenset()
+
+        return SFTPAuthorization(True, rights)
+    elif isinstance(result, Mapping):
+        allowed = result.get('allowed', result.get('allow',
+                                                   result.get('authorized')))
+        rights_value = result.get('rights')
+
+        if rights_value is None:
+            rights_value = result.get('max_rights')
+
+        if rights_value is None:
+            rights_value = result.get('permissions')
+
+        rights = _normalize_rights(rights_value)
+        source = result.get('source', result.get('approval_source'))
+        object_id = result.get('object_id', result.get('object'))
+        reason = result.get('reason', '')
+
+        if allowed is None and rights is not None:
+            allowed = True
+
+        return SFTPAuthorization(bool(allowed), rights, source, object_id,
+                                 str(reason or ''))
+    else:
+        allowed = getattr(result, 'allowed', None)
+        if allowed is None:
+            allowed = getattr(result, 'allow',
+                              getattr(result, 'authorized', None))
+
+        rights_value = getattr(result, 'rights', None)
+
+        if rights_value is None:
+            rights_value = getattr(result, 'max_rights', None)
+
+        if rights_value is None:
+            rights_value = getattr(result, 'permissions', None)
+
+        rights = _normalize_rights(rights_value)
+
+        if allowed is None and rights is not None:
+            allowed = True
+        elif allowed is None:
+            allowed = bool(result)
+
+        return SFTPAuthorization(
+            bool(allowed), rights,
+            getattr(result, 'source', None) or
+            getattr(result, 'approval_source', None),
+            getattr(result, 'object_id', None) or
+            getattr(result, 'object', None),
+            str(getattr(result, 'reason', '') or ''))
+
+
+_authorizer_wrappers = weakref.WeakKeyDictionary()
+_bound_authorizer_wrappers = weakref.WeakKeyDictionary()
+
+
+def _get_authorizer_wrapper(key: object) -> Optional[SFTPRequestAuthorizer]:
+    """Return a cached wrapper for an authorizer callback"""
+
+    wrapper_ref = _authorizer_wrappers.get(key)
+    return wrapper_ref() if wrapper_ref else None
+
+
+def _set_authorizer_wrapper(key: object,
+                            wrapper: SFTPRequestAuthorizer) -> None:
+    """Cache a wrapper for an authorizer callback"""
+
+    _authorizer_wrappers[key] = weakref.ref(wrapper)
+
+
+def _coerce_authorizer(authorizer: object) -> Optional[object]:
+    """Convert a plain callback into an SFTPRequestAuthorizer"""
+
+    if authorizer is None or isinstance(authorizer, SFTPRequestAuthorizer):
+        return authorizer
+
+    if hasattr(authorizer, 'generation') or hasattr(authorizer, 'revoke'):
+        return authorizer
+
+    try:
+        owner = getattr(authorizer, '__self__', None)
+        function = getattr(authorizer, '__func__', None)
+
+        if owner is not None and function is not None:
+            wrappers = _bound_authorizer_wrappers.get(owner)
+
+            if wrappers is None:
+                wrappers = {}
+                _bound_authorizer_wrappers[owner] = wrappers
+
+            wrapper_ref = wrappers.get(function)
+            wrapper = wrapper_ref() if wrapper_ref else None
+
+            if wrapper is None:
+                wrapper = SFTPRequestAuthorizer(authorizer)
+                wrappers[function] = weakref.ref(wrapper)
+
+            return wrapper
+
+        wrapper = _get_authorizer_wrapper(authorizer)
+
+        if wrapper is None:
+            wrapper = SFTPRequestAuthorizer(authorizer)
+            _set_authorizer_wrapper(authorizer, wrapper)
+
+        return wrapper
+    except TypeError:
+        return SFTPRequestAuthorizer(authorizer)
 
 
 MIN_SFTP_VERSION = 3
@@ -6052,6 +6711,35 @@ class SFTPClient:
         await self._handler.wait_closed()
 
 
+class _SFTPHandleRecord:
+    """Authorization and identity information for an open SFTP handle"""
+
+    __slots__ = ('handle', 'token', 'kind', 'file_obj', 'path',
+                 'original_path', 'rights', 'approval_source',
+                 'approval_generation', 'object_id', 'closed', 'iterator',
+                 'version')
+
+    def __init__(self, handle: bytes, token: int, kind: str,
+                 path: bytes, original_path: Optional[bytes],
+                 rights: FrozenSet[str], approval_source: object,
+                 approval_generation: int, file_obj: object = None,
+                 object_id: object = None,
+                 iterator: Optional[AsyncIterator['SFTPName']] = None):
+        self.handle = handle
+        self.token = token
+        self.kind = kind
+        self.file_obj = file_obj
+        self.path = path
+        self.original_path = original_path
+        self.rights = rights
+        self.approval_source = approval_source
+        self.approval_generation = approval_generation
+        self.object_id = object_id
+        self.closed = False
+        self.iterator = iterator
+        self.version = 0
+
+
 class SFTPServerHandler(SFTPHandler):
     """An SFTP server session handler"""
 
@@ -6098,25 +6786,144 @@ class SFTPServerHandler(SFTPHandler):
                         (b'fstatvfs@openssh.com', b'2')]
 
     def __init__(self, server: 'SFTPServer', reader: 'SSHReader[bytes]',
-                 writer: 'SSHWriter[bytes]', sftp_version: int):
+                 writer: 'SSHWriter[bytes]', sftp_version: int,
+                 authorizer: object = None):
         super().__init__(reader, writer)
 
         self._server = server
         self._version = sftp_version
         self._nonstandard_symlink = False
         self._next_handle = 0
+        self._next_handle_token = 0
         self._file_handles: Dict[bytes, object] = {}
         self._dir_handles: Dict[bytes, AsyncIterator[SFTPName]] = {}
+        self._handle_records: Dict[bytes, _SFTPHandleRecord] = {}
+        self._closed = False
+        self._local_generation = 0
+        self._active_operations = 0
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
+
+        if authorizer is None:
+            authorizer = getattr(server, 'request_authorizer', None)
+
+        if authorizer is None:
+            authorizer = getattr(server, 'authorizer', None)
+
+        self._authorizer = _coerce_authorizer(authorizer)
+
+        server_authorizer = getattr(server, 'authorize_request', None)
+
+        if callable(server_authorizer) and \
+                getattr(server_authorizer, '__func__', None) is not \
+                getattr(SFTPServer, 'authorize_request', None):
+            self._server_authorizer = server_authorizer
+        else:
+            server_authorizer = getattr(server, 'authorize', None)
+
+            if callable(server_authorizer) and \
+                    getattr(server_authorizer, '__func__', None) is not \
+                    getattr(SFTPServer, 'authorize', None):
+                self._server_authorizer = server_authorizer
+            else:
+                self._server_authorizer = None
+
+        if self._authorizer and \
+                hasattr(self._authorizer, 'register_handler'):
+            self._authorizer.register_handler(self)
+
+        register_handler = getattr(server, '_register_sftp_handler', None)
+
+        if register_handler:
+            register_handler(self)
+
+    @property
+    def authorizer(self) -> Optional[object]:
+        """The authorizer associated with this SFTP session"""
+
+        return self._authorizer
+
+    @authorizer.setter
+    def authorizer(self, authorizer: object) -> None:
+        """Set the authorizer associated with this SFTP session"""
+
+        self._set_authorizer(authorizer)
+
+    request_authorizer = authorizer
+
+    @property
+    def policy_generation(self) -> int:
+        """The current authorization policy generation"""
+
+        return self._current_generation()
+
+    @policy_generation.setter
+    def policy_generation(self, generation: int) -> None:
+        """Update the current authorization policy generation"""
+
+        if self._authorizer:
+            try:
+                self._authorizer.generation = generation
+            except (AttributeError, TypeError):
+                pass
+
+        server_generation = getattr(self._server, '_authorization_generation',
+                                    None)
+
+        if server_generation is not None:
+            # pylint: disable=protected-access
+            self._server._authorization_generation = generation
+
+        self._local_generation = generation
+
+    generation = policy_generation
+
+    def _set_authorizer(self, authorizer: object) -> None:
+        """Replace the authorizer associated with this handler"""
+
+        authorizer = _coerce_authorizer(authorizer)
+
+        if self._authorizer and \
+                hasattr(self._authorizer, 'unregister_handler'):
+            self._authorizer.unregister_handler(self)
+
+        self._authorizer = authorizer
+
+        if self._authorizer and \
+                hasattr(self._authorizer, 'register_handler'):
+            self._authorizer.register_handler(self)
+
+    def set_authorizer(self, authorizer: object) -> None:
+        """Replace the authorizer associated with this handler"""
+
+        self._set_authorizer(authorizer)
 
     async def _cleanup(self, exc: Optional[Exception]) -> None:
         """Clean up this SFTP server session"""
 
+        self._closed = True
+
         if self._server: # pragma: no branch
-            for file_obj in list(self._file_handles.values()):
+            for handle, file_obj in list(self._file_handles.items()):
+                record = self._handle_records.get(handle)
+
+                if record:
+                    record.closed = True
+
                 result = self._server.close(file_obj)
 
                 if inspect.isawaitable(result):
                     await result
+
+            for record in list(self._handle_records.values()):
+                record.closed = True
+
+                if record.iterator:
+                    result = record.iterator.aclose() \
+                        if hasattr(record.iterator, 'aclose') else None
+
+                    if inspect.isawaitable(result):
+                        await result
 
             result = self._server.exit()
 
@@ -6125,6 +6932,17 @@ class SFTPServerHandler(SFTPHandler):
 
             self._file_handles = {}
             self._dir_handles = {}
+            self._handle_records = {}
+
+        if self._authorizer and \
+                hasattr(self._authorizer, 'unregister_handler'):
+            self._authorizer.unregister_handler(self)
+
+        unregister_handler = getattr(self._server,
+                                     '_unregister_sftp_handler', None)
+
+        if unregister_handler:
+            unregister_handler(self)
 
         self.logger.info('SFTP server exited%s', ': ' + str(exc) if exc else '')
 
@@ -6138,8 +6956,477 @@ class SFTPServerHandler(SFTPHandler):
             self._next_handle = (self._next_handle + 1) & 0xffffffff
 
             if (handle not in self._file_handles and
-                    handle not in self._dir_handles):
+                    handle not in self._dir_handles and
+                    handle not in self._handle_records):
                 return handle
+
+    def _get_next_handle_token(self) -> int:
+        """Return a token which uniquely identifies a handle lifetime"""
+
+        token = self._next_handle_token
+        self._next_handle_token += 1
+        return token
+
+    def _get_session_identity(self) -> Tuple[object, object, Optional[str]]:
+        """Return the session object, identity, and username"""
+
+        channel = getattr(self._server, 'channel', None)
+        connection = None
+        username = None
+
+        if channel is not None:
+            get_connection = getattr(channel, 'get_connection', None)
+
+            if get_connection:
+                try:
+                    connection = get_connection()
+                except Exception: # pragma: no cover
+                    connection = None
+
+        for obj in (connection, channel):
+            get_extra_info = getattr(obj, 'get_extra_info', None)
+
+            if get_extra_info:
+                try:
+                    username = get_extra_info('username')
+                except Exception: # pragma: no cover
+                    username = None
+
+                if username is not None:
+                    break
+
+        identity = username if username is not None else connection or channel
+
+        if identity is None:
+            identity = self._server
+
+        return channel, identity, cast(Optional[str], username)
+
+    def _canonical_path(self, path: Optional[bytes]) -> Optional[bytes]:
+        """Return the normalized path the server will operate on"""
+
+        if path is None:
+            return None
+
+        map_path = getattr(self._server, 'map_path', None)
+
+        if map_path:
+            path = map_path(path)
+
+        if isinstance(path, str): # pragma: cover only win32
+            path = os.fsencode(path)
+
+        return posixpath.normpath(cast(bytes, path))
+
+    def _current_generation(self) -> int:
+        """Return the current policy generation"""
+
+        if self._authorizer:
+            generation = getattr(self._authorizer, 'generation', None)
+
+            if callable(generation):
+                generation = generation()
+
+            if generation is not None:
+                return cast(int, generation)
+
+        generation = getattr(self._server, '_authorization_generation', None)
+
+        if generation is not None:
+            return cast(int, generation)
+
+        return self._local_generation
+
+    def _new_request(self, operation: str, *,
+                     path: Optional[bytes] = None,
+                     canonical_path: Optional[bytes] = None,
+                     original_path: Optional[bytes] = None,
+                     oldpath: Optional[bytes] = None,
+                     newpath: Optional[bytes] = None,
+                     handle: Optional[bytes] = None,
+                     record: Optional[_SFTPHandleRecord] = None,
+                     rights: Iterable[str] = (),
+                     max_rights: Iterable[str] = (),
+                     generation: Optional[int] = None,
+                     pkttype: Optional[int] = None,
+                     flags: int = 0, pflags: int = 0,
+                     desired_access: int = 0,
+                     attrs: Optional['SFTPAttrs'] = None,
+                     offset: Optional[int] = None,
+                     length: Optional[int] = None,
+                     data_length: Optional[int] = None,
+                     role: Optional[str] = None) -> SFTPRequest:
+        """Construct a request object for an authorizer"""
+
+        if canonical_path is None:
+            canonical_path = self._canonical_path(path)
+
+        channel, identity, username = self._get_session_identity()
+
+        if record:
+            handle = record.handle if handle is None else handle
+            canonical_path = record.path
+            original_path = record.original_path
+            rights = record.rights if not rights else rights
+            max_rights = record.rights
+        elif operation in ('open', 'opendir') and not max_rights:
+            max_rights = rights
+
+        rights = frozenset(rights)
+        max_rights = frozenset(max_rights)
+
+        return SFTPRequest(
+            operation=operation, session=channel, identity=identity,
+            username=username, path=canonical_path,
+            original_path=original_path, oldpath=oldpath, newpath=newpath,
+            role=role, handle=handle,
+            handle_token=record.token if record else None,
+            file_obj=record.file_obj if record else None,
+            object_id=record.object_id if record else None,
+            approval_source=record.approval_source if record else None,
+            rights=rights, max_rights=max_rights,
+            generation=self._current_generation()
+            if generation is None else generation,
+            version=self._version, pkttype=pkttype, flags=flags,
+            pflags=pflags, desired_access=desired_access, attrs=attrs,
+            offset=offset, length=length, data_length=data_length,
+            server=self._server, channel=channel)
+
+    def _check_authorization_point(self, request: SFTPRequest) -> None:
+        """Check that a request is still authorized to enter the filesystem"""
+
+        if self._closed:
+            raise SFTPPermissionDenied('Connection closed')
+
+        if self._current_generation() != request.generation:
+            raise SFTPPermissionDenied('Authorization changed')
+
+    async def _authorize(self, request: SFTPRequest, *,
+                         generation: Optional[int] = None,
+                         attributes_optional: bool = False) -> \
+            SFTPAuthorization:
+        """Run the configured authorizers for a parsed request"""
+
+        if self._closed:
+            raise SFTPPermissionDenied('Connection closed')
+
+        if generation is not None:
+            request.generation = generation
+
+        authorizations: List[SFTPAuthorization] = []
+
+        try:
+            if self._authorizer:
+                authorizations.append(_normalize_authorization(
+                    await _call_authorizer(self._authorizer, request),
+                    request))
+
+            if self._server_authorizer:
+                authorizations.append(_normalize_authorization(
+                    await _call_authorizer(self._server_authorizer, request),
+                    request))
+        except asyncio.CancelledError:
+            raise
+        except SFTPError:
+            raise
+        except Exception as exc: # pragma: no cover
+            self.logger.debug1('SFTP authorization failed: %s', exc,
+                               exc_info=sys.exc_info)
+            raise SFTPPermissionDenied('Authorization failed') from None
+
+        if self._closed:
+            raise SFTPPermissionDenied('Connection closed')
+
+        if self._current_generation() != request.generation:
+            raise SFTPPermissionDenied('Authorization changed')
+
+        if not authorizations:
+            authorization = SFTPAuthorization(True, request.rights)
+        else:
+            allowed = all(auth.allowed for auth in authorizations)
+            granted_rights: Optional[FrozenSet[str]] = None
+            source = None
+            object_id = None
+            reason = ''
+
+            for auth in authorizations:
+                if auth.rights is not None:
+                    granted_rights = auth.rights if granted_rights is None \
+                        else granted_rights & auth.rights
+
+                source = source if source is not None else auth.source
+                object_id = object_id if object_id is not None \
+                    else auth.object_id
+                reason = reason or auth.reason
+
+            if granted_rights is None:
+                granted_rights = request.rights
+
+            required_rights = request.rights
+
+            if attributes_optional and request.operation == 'open':
+                access_rights = request.rights & {
+                    SFTP_RIGHT_READ, SFTP_RIGHT_WRITE, SFTP_RIGHT_APPEND
+                }
+
+                if SFTP_RIGHT_READ in access_rights and \
+                        SFTP_RIGHT_READ not in granted_rights:
+                    allowed = False
+
+                if access_rights & {SFTP_RIGHT_WRITE, SFTP_RIGHT_APPEND} and \
+                        not granted_rights & {SFTP_RIGHT_WRITE,
+                                              SFTP_RIGHT_APPEND}:
+                    allowed = False
+
+                required_rights = frozenset()
+            elif attributes_optional:
+                required_rights = required_rights - {
+                    SFTP_RIGHT_READ_ATTRIBUTES,
+                    SFTP_RIGHT_WRITE_ATTRIBUTES
+                }
+
+            if not required_rights <= granted_rights:
+                allowed = False
+
+            authorization = SFTPAuthorization(
+                allowed, granted_rights, source, object_id, reason)
+
+        request.granted_rights = authorization.rights
+
+        if not authorization.allowed:
+            raise SFTPPermissionDenied(
+                authorization.reason or 'Permission denied')
+
+        return authorization
+
+    def _begin_operation(self, request: SFTPRequest) -> None:
+        """Record entry into a filesystem operation"""
+
+        self._check_authorization_point(request)
+
+        self._active_operations += 1
+        self._idle_event.clear()
+
+        if self._authorizer and \
+                hasattr(self._authorizer, 'operation_started'):
+            self._authorizer.operation_started()
+
+        operation_started = getattr(self._server, '_operation_started', None)
+
+        if operation_started:
+            operation_started()
+
+    def _end_operation(self, request: Optional[SFTPRequest] = None) -> None:
+        """Record completion of a filesystem operation"""
+
+        # pylint: disable=unused-argument
+
+        if self._active_operations:
+            self._active_operations -= 1
+
+        if not self._active_operations:
+            self._idle_event.set()
+
+        if self._authorizer and \
+                hasattr(self._authorizer, 'operation_finished'):
+            self._authorizer.operation_finished()
+
+        operation_finished = getattr(self._server, '_operation_finished', None)
+
+        if operation_finished:
+            operation_finished()
+
+    async def _run_authorized(self, request: SFTPRequest,
+                              operation: Callable[[], MaybeAwait[_T]], *,
+                              generation: Optional[int] = None) -> _T:
+        """Authorize a request and then run one filesystem operation"""
+
+        await self._authorize(request, generation=generation)
+        self._begin_operation(request)
+
+        try:
+            result = operation()
+
+            if inspect.isawaitable(result):
+                result = await cast(Awaitable[_T], result)
+
+            return cast(_T, result)
+        finally:
+            self._end_operation(request)
+
+    async def wait_authorization_idle(self) -> None:
+        """Wait for currently executing filesystem operations to finish"""
+
+        while self._active_operations:
+            await self._idle_event.wait()
+
+    def revoke_authorization(self) -> object:
+        """Revoke authorization and return an awaitable idle waiter"""
+
+        if self._authorizer and hasattr(self._authorizer, 'revoke'):
+            return self._authorizer.revoke()
+
+        if self._authorizer:
+            generation = getattr(self._authorizer, 'generation', None)
+
+            if generation is not None and not callable(generation):
+                try:
+                    self._authorizer.generation = generation + 1
+                except (AttributeError, TypeError):
+                    pass
+
+        self._local_generation += 1
+        generation = getattr(self._server, '_authorization_generation', None)
+
+        if generation is not None:
+            # pylint: disable=protected-access
+            self._server._authorization_generation = generation + 1
+
+        if not self._active_operations:
+            self._idle_event.set()
+
+        return _WaitForIdle(self.wait_authorization_idle)
+
+    def _get_handle_record(self, handle: bytes, *,
+                           kind: Optional[str] = None) -> _SFTPHandleRecord:
+        """Return the live record associated with a handle"""
+
+        record = self._handle_records.get(handle)
+
+        if not record or record.closed or record.kind != (kind or record.kind):
+            raise SFTPInvalidHandle('Invalid file handle')
+
+        return record
+
+    def _check_handle_record(self, handle: bytes,
+                             record: _SFTPHandleRecord) -> None:
+        """Verify that a handle is still the same live approval"""
+
+        if record.closed or self._handle_records.get(handle) is not record:
+            raise SFTPInvalidHandle('Invalid file handle')
+
+        if record.kind == 'file':
+            if self._file_handles.get(handle) is not record.file_obj:
+                raise SFTPInvalidHandle('Invalid file handle')
+        elif self._dir_handles.get(handle) is not record.iterator:
+            raise SFTPInvalidHandle('Invalid file handle')
+
+    async def _run_handle_authorized(self, request: SFTPRequest,
+                                     record: _SFTPHandleRecord,
+                                     operation: Callable[[], MaybeAwait[_T]],
+                                     *, required_rights: Optional[
+                                         Iterable[str]] = None,
+                                     attributes_optional: bool = False) \
+            -> _T:
+        """Authorize a handle request and then run one filesystem operation"""
+
+        self._check_handle_record(cast(bytes, request.handle), record)
+        authorization = await self._authorize(
+            request, attributes_optional=attributes_optional)
+
+        if required_rights is None:
+            required_rights = request.rights
+
+        if frozenset(required_rights) - record.rights:
+            raise SFTPPermissionDenied(
+                'Operation exceeds the permissions granted on this handle')
+
+        self._check_handle_record(cast(bytes, request.handle), record)
+        self._begin_operation(request)
+
+        try:
+            result = operation()
+
+            if inspect.isawaitable(result):
+                result = await cast(Awaitable[_T], result)
+
+            return cast(_T, result)
+        finally:
+            self._end_operation(request)
+
+    def _activation_metadata(self, authorization: SFTPAuthorization,
+                             request: SFTPRequest) -> \
+            Tuple[object, FrozenSet[str]]:
+        """Return the approval source and rights for a new handle"""
+
+        source = authorization.source
+
+        if source is None:
+            source = request.path
+
+        rights = authorization.rights
+
+        if rights is None:
+            rights = request.rights
+        else:
+            rights = rights & request.rights
+
+        return source, rights
+
+    @staticmethod
+    def _attribute_right(record: _SFTPHandleRecord, preferred: str,
+                         fallback: str, *others: str) -> str:
+        """Return the best handle right for an attribute operation"""
+
+        if preferred in record.rights:
+            return preferred
+        elif fallback in record.rights:
+            return fallback
+
+        for right in others:
+            if right in record.rights:
+                return right
+
+        return preferred
+
+    def _new_pair_requests(self, operation: str, oldpath: bytes,
+                           newpath: bytes,
+                           source_rights: Iterable[str],
+                           destination_rights: Iterable[str], *,
+                           pkttype: int,
+                           flags: int = 0) -> \
+            Tuple[SFTPRequest, SFTPRequest]:
+        """Build the two location checks for a two-path operation"""
+
+        generation = self._current_generation()
+        canonical_oldpath = self._canonical_path(oldpath)
+        canonical_newpath = self._canonical_path(newpath)
+
+        source_request = self._new_request(
+            operation, path=oldpath, canonical_path=canonical_oldpath,
+            original_path=oldpath, oldpath=canonical_oldpath,
+            newpath=canonical_newpath, rights=source_rights,
+            generation=generation, pkttype=pkttype, flags=flags,
+            role='source')
+
+        destination_request = self._new_request(
+            operation, path=newpath, canonical_path=canonical_newpath,
+            original_path=newpath, oldpath=canonical_oldpath,
+            newpath=canonical_newpath, rights=destination_rights,
+            generation=generation, pkttype=pkttype, flags=flags,
+            role='destination')
+
+        return source_request, destination_request
+
+    async def _authorize_pair(self, source_request: SFTPRequest,
+                              destination_request: SFTPRequest) -> None:
+        """Authorize both locations of a two-path operation"""
+
+        generation = source_request.generation
+        error: Optional[SFTPError] = None
+
+        try:
+            await self._authorize(source_request, generation=generation)
+        except SFTPError as exc:
+            error = exc
+
+        try:
+            await self._authorize(destination_request, generation=generation)
+        except SFTPError as exc:
+            error = error or exc
+
+        if error:
+            raise error
 
     async def _process_packet(self, pkttype: int, pktid: int,
                               packet: SSHPacket) -> None:
@@ -6332,15 +7619,50 @@ class SFTPServerHandler(SFTPHandler):
                 raise SFTPInvalidParameter(
                     f'Unsupported open flags: 0x{unsupported_flags:08x}')
 
-            result = self._server.open56(path, desired_access, flags, attrs)
+            rights = _rights_for_open56(desired_access, flags)
+            request = self._new_request(
+                'open', path=path, original_path=path, rights=rights,
+                pkttype=FXP_OPEN, flags=flags, pflags=0,
+                desired_access=desired_access, attrs=attrs)
+
+            authorization = await self._authorize(request,
+                                                  attributes_optional=True)
+            self._begin_operation(request)
+
+            try:
+                result = self._server.open56(path, desired_access, flags,
+                                             attrs)
+
+                if inspect.isawaitable(result):
+                    result = await cast(Awaitable[object], result)
+            finally:
+                self._end_operation(request)
         else:
-            result = self._server.open(path, pflags, attrs)
+            rights = _rights_for_pflags(pflags)
+            request = self._new_request(
+                'open', path=path, original_path=path, rights=rights,
+                pkttype=FXP_OPEN, pflags=pflags, attrs=attrs)
 
-        if inspect.isawaitable(result):
-            result = await cast(Awaitable[object], result)
+            authorization = await self._authorize(request,
+                                                  attributes_optional=True)
+            self._begin_operation(request)
 
+            try:
+                result = self._server.open(path, pflags, attrs)
+
+                if inspect.isawaitable(result):
+                    result = await cast(Awaitable[object], result)
+            finally:
+                self._end_operation(request)
+
+        source, max_rights = self._activation_metadata(authorization, request)
         handle = self._get_next_handle()
         self._file_handles[handle] = result
+        self._handle_records[handle] = _SFTPHandleRecord(
+            handle, self._get_next_handle_token(), 'file',
+            cast(bytes, request.path), request.original_path, max_rights,
+            source, request.generation, file_obj=result,
+            object_id=id(result))
         return handle
 
     async def _process_close(self, packet: SSHPacket) -> None:
@@ -6353,6 +7675,11 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received close for handle %s', handle.hex())
 
+        record = self._handle_records.pop(handle, None)
+
+        if record:
+            record.closed = True
+
         file_obj = self._file_handles.pop(handle, None)
         if file_obj:
             result = self._server.close(file_obj)
@@ -6362,7 +7689,14 @@ class SFTPServerHandler(SFTPHandler):
 
             return
 
-        if self._dir_handles.pop(handle, None) is not None:
+        names = self._dir_handles.pop(handle, None)
+
+        if names is not None:
+            result = names.aclose() if hasattr(names, 'aclose') else None
+
+            if inspect.isawaitable(result):
+                await result
+
             return
 
         raise SFTPInvalidHandle('Invalid file handle')
@@ -6380,10 +7714,16 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received read for %s at offset %d in handle %s',
                            plural(length, 'byte'), offset, handle.hex())
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        request = self._new_request(
+            'read', handle=handle, record=record,
+            rights=(SFTP_RIGHT_READ,), pkttype=FXP_READ,
+            offset=offset, length=length)
 
-        if file_obj:
-            result = self._server.read(file_obj, offset, length)
+        async def _read() -> Tuple[bytes, bool]:
+            """Read data and determine whether the end was reached"""
+
+            result = self._server.read(record.file_obj, offset, length)
 
             if inspect.isawaitable(result):
                 result = await cast(Awaitable[bytes], result)
@@ -6392,18 +7732,18 @@ class SFTPServerHandler(SFTPHandler):
 
             if self._version >= 6:
                 attrs = await self._server.convert_attrs(
-                    self._server.fstat(file_obj))
+                    self._server.fstat(record.file_obj))
 
                 at_end = offset + len(result) == attrs.size
             else:
                 at_end = False
 
             if result:
-                return cast(bytes, result), at_end
+                return result, at_end
             else:
                 raise SFTPEOFError
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+
+        return await self._run_handle_authorized(request, record, _read)
 
     async def _process_write(self, packet: SSHPacket) -> int:
         """Process an incoming SFTP write request"""
@@ -6418,17 +7758,23 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received write for %s at offset %d in handle %s',
                            plural(len(data), 'byte'), offset, handle.hex())
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        request = self._new_request(
+            'write', handle=handle, record=record,
+            rights=(SFTP_RIGHT_WRITE,), pkttype=FXP_WRITE,
+            offset=offset, length=len(data), data_length=len(data))
 
-        if file_obj:
-            result = self._server.write(file_obj, offset, data)
+        async def _write() -> int:
+            """Write data to the open file"""
+
+            result = self._server.write(record.file_obj, offset, data)
 
             if inspect.isawaitable(result):
                 result = await cast(Awaitable[int], result)
 
             return cast(int, result)
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+
+        return await self._run_handle_authorized(request, record, _write)
 
     async def _process_lstat(self, packet: SSHPacket) -> _SFTPOSAttrs:
         """Process an incoming SFTP lstat request"""
@@ -6445,14 +7791,14 @@ class SFTPServerHandler(SFTPHandler):
 
         # Ignore flags for now, returning all available fields
 
-        result = self._server.lstat(path)
+        request = self._new_request(
+            'lstat', path=path, original_path=path,
+            rights=(SFTP_RIGHT_STAT,),
+            pkttype=FXP_LSTAT, flags=flags)
 
-        if inspect.isawaitable(result):
-            result = await cast(Awaitable[_SFTPOSAttrs], result)
-
-        result: _SFTPOSAttrs
-
-        return result
+        return await self._run_authorized(
+            request, lambda: cast(MaybeAwait[_SFTPOSAttrs],
+                                  self._server.lstat(path)))
 
     async def _process_fstat(self, packet: SSHPacket) -> _SFTPOSAttrs:
         """Process an incoming SFTP fstat request"""
@@ -6467,20 +7813,22 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received fstat for handle %s%s', handle.hex(),
                            f', flags=0x{flags:08x}' if flags else '')
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        max_right = self._attribute_right(record, SFTP_RIGHT_READ_ATTRIBUTES,
+                                          SFTP_RIGHT_READ,
+                                          SFTP_RIGHT_WRITE,
+                                          SFTP_RIGHT_APPEND)
+        request = self._new_request(
+            'fstat', handle=handle, record=record,
+            rights=(SFTP_RIGHT_READ_ATTRIBUTES,), pkttype=FXP_FSTAT,
+            flags=flags)
 
-        if file_obj:
-            # Ignore flags for now, returning all available fields
-            result = self._server.fstat(file_obj)
-
-            if inspect.isawaitable(result):
-                result = await cast(Awaitable[_SFTPOSAttrs], result)
-
-            result: _SFTPOSAttrs
-
-            return result
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+        # Ignore flags for now, returning all available fields
+        return await self._run_handle_authorized(
+            request, record,
+            lambda: cast(MaybeAwait[_SFTPOSAttrs],
+                         self._server.fstat(record.file_obj)),
+            required_rights=(max_right,), attributes_optional=True)
 
     async def _process_setstat(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP setstat request"""
@@ -6493,10 +7841,13 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received setstat for %s%s', path, hide_empty(attrs))
 
-        result = self._server.setstat(path, attrs)
+        request = self._new_request(
+            'setstat', path=path, original_path=path,
+            rights=(SFTP_RIGHT_SETSTAT,),
+            pkttype=FXP_SETSTAT, attrs=attrs)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._run_authorized(
+            request, lambda: self._server.setstat(path, attrs))
 
     async def _process_fsetstat(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP fsetstat request"""
@@ -6510,15 +7861,20 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received fsetstat for handle %s%s',
                            handle.hex(), hide_empty(attrs))
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        max_right = self._attribute_right(record,
+                                          SFTP_RIGHT_WRITE_ATTRIBUTES,
+                                          SFTP_RIGHT_WRITE,
+                                          SFTP_RIGHT_APPEND)
+        request = self._new_request(
+            'fsetstat', handle=handle, record=record,
+            rights=(SFTP_RIGHT_WRITE_ATTRIBUTES,), pkttype=FXP_FSETSTAT,
+            attrs=attrs)
 
-        if file_obj:
-            result = self._server.fsetstat(file_obj, attrs)
-
-            if inspect.isawaitable(result):
-                await result
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+        await self._run_handle_authorized(
+            request, record,
+            lambda: self._server.fsetstat(record.file_obj, attrs),
+            required_rights=(max_right,), attributes_optional=True)
 
     async def _process_opendir(self, packet: SSHPacket) -> bytes:
         """Process an incoming SFTP opendir request"""
@@ -6530,8 +7886,28 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received opendir for %s', path)
 
+        request = self._new_request(
+            'opendir', path=path, original_path=path,
+            rights=(SFTP_RIGHT_LIST,),
+            pkttype=FXP_OPENDIR)
+
+        authorization = await self._authorize(request,
+                                              attributes_optional=True)
+        self._begin_operation(request)
+
+        try:
+            names = self._server.scandir(path)
+        finally:
+            self._end_operation(request)
+
+        source, max_rights = self._activation_metadata(authorization, request)
         handle = self._get_next_handle()
-        self._dir_handles[handle] = self._server.scandir(path)
+        self._dir_handles[handle] = names
+        self._handle_records[handle] = _SFTPHandleRecord(
+            handle, self._get_next_handle_token(), 'dir',
+            cast(bytes, request.path), request.original_path, max_rights,
+            source, request.generation, file_obj=names,
+            object_id=id(names), iterator=names)
         return handle
 
     async def _process_readdir(self, packet: SSHPacket) -> _SFTPNames:
@@ -6544,9 +7920,17 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received readdir for handle %s', handle.hex())
 
-        names = self._dir_handles.get(handle)
+        record = self._get_handle_record(handle, kind='dir')
+        request = self._new_request(
+            'readdir', handle=handle, record=record,
+            rights=(SFTP_RIGHT_LIST,), pkttype=FXP_READDIR)
 
-        if names:
+        async def _readdir() -> _SFTPNames:
+            """Read the next page of directory entries"""
+
+            names = record.iterator
+            assert names is not None
+
             count = 0
             result: List[SFTPName] = []
 
@@ -6567,8 +7951,8 @@ class SFTPServerHandler(SFTPHandler):
                 return result, count < _MAX_READDIR_NAMES
             else:
                 raise SFTPEOFError
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+
+        return await self._run_handle_authorized(request, record, _readdir)
 
     async def _process_remove(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP remove request"""
@@ -6580,10 +7964,13 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received remove for %s', path)
 
-        result = self._server.remove(path)
+        request = self._new_request(
+            'remove', path=path, original_path=path,
+            rights=(SFTP_RIGHT_DELETE,),
+            pkttype=FXP_REMOVE)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._run_authorized(
+            request, lambda: self._server.remove(path))
 
     async def _process_mkdir(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP mkdir request"""
@@ -6596,10 +7983,13 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received mkdir for %s', path)
 
-        result = self._server.mkdir(path, attrs)
+        request = self._new_request(
+            'mkdir', path=path, original_path=path,
+            rights=(SFTP_RIGHT_CREATE,),
+            pkttype=FXP_MKDIR, attrs=attrs)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._run_authorized(
+            request, lambda: self._server.mkdir(path, attrs))
 
     async def _process_rmdir(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP rmdir request"""
@@ -6611,10 +8001,13 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received rmdir for %s', path)
 
-        result = self._server.rmdir(path)
+        request = self._new_request(
+            'rmdir', path=path, original_path=path,
+            rights=(SFTP_RIGHT_DELETE,),
+            pkttype=FXP_RMDIR)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._run_authorized(
+            request, lambda: self._server.rmdir(path))
 
     async def _process_realpath(self, packet: SSHPacket) -> _SFTPNames:
         """Process an incoming SFTP realpath request"""
@@ -6644,24 +8037,34 @@ class SFTPServerHandler(SFTPHandler):
         for cpath in compose_paths:
             path = posixpath.join(path, cpath)
 
-        result = self._server.realpath(path)
+        request = self._new_request(
+            'realpath', path=path, original_path=path,
+            rights=(SFTP_RIGHT_STAT,), pkttype=FXP_REALPATH,
+            flags=check)
 
-        if inspect.isawaitable(result):
-            result = await cast(Awaitable[bytes], result)
+        async def _realpath() -> _SFTPNames:
+            """Resolve a path and optionally return its attributes"""
 
-        result: bytes
+            result = self._server.realpath(path)
 
-        attrs = SFTPAttrs()
+            if inspect.isawaitable(result):
+                result = await cast(Awaitable[bytes], result)
 
-        if check != FXRP_NO_CHECK:
-            try:
-                attrs = await self._server.convert_attrs(
-                    self._server.stat(result))
-            except (OSError, SFTPError):
-                if check == FXRP_STAT_ALWAYS:
-                    raise
+            result: bytes
 
-        return [SFTPName(result, attrs=attrs)], False
+            attrs = SFTPAttrs()
+
+            if check != FXRP_NO_CHECK:
+                try:
+                    attrs = await self._server.convert_attrs(
+                        self._server.stat(result))
+                except (OSError, SFTPError):
+                    if check == FXRP_STAT_ALWAYS:
+                        raise
+
+            return [SFTPName(result, attrs=attrs)], False
+
+        return await self._run_authorized(request, _realpath)
 
     async def _process_stat(self, packet: SSHPacket) -> _SFTPOSAttrs:
         """Process an incoming SFTP stat request"""
@@ -6677,14 +8080,14 @@ class SFTPServerHandler(SFTPHandler):
                            f', flags=0x{flags:08x}' if flags else '')
 
         # Ignore flags for now, returning all available fields
-        result = self._server.stat(path)
+        request = self._new_request(
+            'stat', path=path, original_path=path,
+            rights=(SFTP_RIGHT_STAT,),
+            pkttype=FXP_STAT, flags=flags)
 
-        if inspect.isawaitable(result):
-            result = await cast(Awaitable[_SFTPOSAttrs], result)
-
-        result: _SFTPOSAttrs
-
-        return result
+        return await self._run_authorized(
+            request, lambda: cast(MaybeAwait[_SFTPOSAttrs],
+                                  self._server.stat(path)))
 
     async def _process_rename(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP rename request"""
@@ -6705,13 +8108,26 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received rename request from %s to %s%s',
                            oldpath, newpath, flag_text)
 
-        if flags:
-            result = self._server.posix_rename(oldpath, newpath)
-        else:
-            result = self._server.rename(oldpath, newpath)
+        source_request, destination_request = self._new_pair_requests(
+            'rename', oldpath, newpath,
+            (SFTP_RIGHT_RENAME,), (SFTP_RIGHT_RENAME,),
+            pkttype=FXP_RENAME, flags=flags)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._authorize_pair(source_request, destination_request)
+        self._begin_operation(source_request)
+
+        if flags:
+            operation = lambda: self._server.posix_rename(oldpath, newpath)
+        else:
+            operation = lambda: self._server.rename(oldpath, newpath)
+
+        try:
+            result = operation()
+
+            if inspect.isawaitable(result):
+                await result
+        finally:
+            self._end_operation(source_request)
 
     async def _process_readlink(self, packet: SSHPacket) -> _SFTPNames:
         """Process an incoming SFTP readlink request"""
@@ -6723,12 +8139,14 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received readlink for %s', path)
 
-        result = self._server.readlink(path)
+        request = self._new_request(
+            'readlink', path=path, original_path=path,
+            rights=(SFTP_RIGHT_READLINK,),
+            pkttype=FXP_READLINK)
 
-        if inspect.isawaitable(result):
-            result = await cast(Awaitable[bytes], result)
-
-        result: bytes
+        result = await self._run_authorized(
+            request, lambda: cast(MaybeAwait[bytes],
+                                  self._server.readlink(path)))
 
         return [SFTPName(result)], False
 
@@ -6747,10 +8165,21 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received symlink request from %s to %s',
                            oldpath, newpath)
 
-        result = self._server.symlink(oldpath, newpath)
+        source_request, destination_request = self._new_pair_requests(
+            'symlink', oldpath, newpath,
+            (SFTP_RIGHT_SYMLINK,), (SFTP_RIGHT_SYMLINK,),
+            pkttype=FXP_SYMLINK)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._authorize_pair(source_request, destination_request)
+        self._begin_operation(source_request)
+
+        try:
+            result = self._server.symlink(oldpath, newpath)
+
+            if inspect.isawaitable(result):
+                await result
+        finally:
+            self._end_operation(source_request)
 
     async def _process_link(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP hard link request"""
@@ -6763,15 +8192,31 @@ class SFTPServerHandler(SFTPHandler):
             self.logger.debug1('Received symlink request from %s to %s',
                                oldpath, newpath)
 
-            result = self._server.symlink(oldpath, newpath)
+            source_rights = (SFTP_RIGHT_SYMLINK,)
+            destination_rights = source_rights
+            operation = lambda: self._server.symlink(oldpath, newpath)
         else:
             self.logger.debug1('Received hardlink request from %s to %s',
                                oldpath, newpath)
 
-            result = self._server.link(oldpath, newpath)
+            source_rights = (SFTP_RIGHT_LINK,)
+            destination_rights = source_rights
+            operation = lambda: self._server.link(oldpath, newpath)
 
-        if inspect.isawaitable(result):
-            await result
+        source_request, destination_request = self._new_pair_requests(
+            'hardlink' if not symlink else 'symlink', oldpath, newpath,
+            source_rights, destination_rights, pkttype=FXP_LINK)
+
+        await self._authorize_pair(source_request, destination_request)
+        self._begin_operation(source_request)
+
+        try:
+            result = operation()
+
+            if inspect.isawaitable(result):
+                await result
+        finally:
+            self._end_operation(source_request)
 
     async def _process_lock(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP byte range lock request"""
@@ -6786,15 +8231,16 @@ class SFTPServerHandler(SFTPHandler):
                            'flags 0x%04x', handle.hex(), offset,
                            length, flags)
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        request = self._new_request(
+            'lock', handle=handle, record=record,
+            rights=(SFTP_RIGHT_WRITE,), pkttype=FXP_BLOCK,
+            flags=flags, offset=offset, length=length)
 
-        if file_obj:
-            result = self._server.lock(file_obj, offset, length, flags)
-
-            if inspect.isawaitable(result): # pragma: no branch
-                await result
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+        await self._run_handle_authorized(
+            request, record,
+            lambda: self._server.lock(record.file_obj, offset, length,
+                                      flags))
 
     async def _process_unlock(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP byte range unlock request"""
@@ -6807,15 +8253,15 @@ class SFTPServerHandler(SFTPHandler):
                            'handle %s, offset %d, length %d',
                            handle.hex(), offset, length)
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        request = self._new_request(
+            'unlock', handle=handle, record=record,
+            rights=(SFTP_RIGHT_WRITE,), pkttype=FXP_UNBLOCK,
+            offset=offset, length=length)
 
-        if file_obj:
-            result = self._server.unlock(file_obj, offset, length)
-
-            if inspect.isawaitable(result): # pragma: no branch
-                await result
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+        await self._run_handle_authorized(
+            request, record,
+            lambda: self._server.unlock(record.file_obj, offset, length))
 
     async def _process_posix_rename(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP POSIX rename request"""
@@ -6827,10 +8273,21 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received POSIX rename request from %s to %s',
                            oldpath, newpath)
 
-        result = self._server.posix_rename(oldpath, newpath)
+        source_request, destination_request = self._new_pair_requests(
+            'posix-rename', oldpath, newpath,
+            (SFTP_RIGHT_RENAME,), (SFTP_RIGHT_RENAME,),
+            pkttype=FXP_EXTENDED)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._authorize_pair(source_request, destination_request)
+        self._begin_operation(source_request)
+
+        try:
+            result = self._server.posix_rename(oldpath, newpath)
+
+            if inspect.isawaitable(result):
+                await result
+        finally:
+            self._end_operation(source_request)
 
     async def _process_statvfs(self, packet: SSHPacket) -> _SFTPOSVFSAttrs:
         """Process an incoming SFTP statvfs request"""
@@ -6840,14 +8297,13 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received statvfs for %s', path)
 
-        result = self._server.statvfs(path)
+        request = self._new_request(
+            'statvfs', path=path, original_path=path,
+            rights=(SFTP_RIGHT_STAT,), pkttype=FXP_EXTENDED)
 
-        if inspect.isawaitable(result):
-            result = await cast(Awaitable[_SFTPOSVFSAttrs], result)
-
-        result: _SFTPOSVFSAttrs
-
-        return result
+        return await self._run_authorized(
+            request, lambda: cast(MaybeAwait[_SFTPOSVFSAttrs],
+                                  self._server.statvfs(path)))
 
     async def _process_fstatvfs(self, packet: SSHPacket) -> _SFTPOSVFSAttrs:
         """Process an incoming SFTP fstatvfs request"""
@@ -6857,19 +8313,20 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received fstatvfs for handle %s', handle.hex())
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        max_right = self._attribute_right(record, SFTP_RIGHT_READ_ATTRIBUTES,
+                                          SFTP_RIGHT_READ,
+                                          SFTP_RIGHT_WRITE,
+                                          SFTP_RIGHT_APPEND)
+        request = self._new_request(
+            'fstatvfs', handle=handle, record=record,
+            rights=(SFTP_RIGHT_READ_ATTRIBUTES,), pkttype=FXP_EXTENDED)
 
-        if file_obj:
-            result = self._server.fstatvfs(file_obj)
-
-            if inspect.isawaitable(result):
-                result = await cast(Awaitable[_SFTPOSVFSAttrs], result)
-
-            result: _SFTPOSVFSAttrs
-
-            return result
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+        return await self._run_handle_authorized(
+            request, record,
+            lambda: cast(MaybeAwait[_SFTPOSVFSAttrs],
+                         self._server.fstatvfs(record.file_obj)),
+            required_rights=(max_right,), attributes_optional=True)
 
     async def _process_openssh_link(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP hard link request"""
@@ -6881,10 +8338,21 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received hardlink request from %s to %s',
                            oldpath, newpath)
 
-        result = self._server.link(oldpath, newpath)
+        source_request, destination_request = self._new_pair_requests(
+            'hardlink', oldpath, newpath,
+            (SFTP_RIGHT_LINK,), (SFTP_RIGHT_LINK,),
+            pkttype=FXP_EXTENDED)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._authorize_pair(source_request, destination_request)
+        self._begin_operation(source_request)
+
+        try:
+            result = self._server.link(oldpath, newpath)
+
+            if inspect.isawaitable(result):
+                await result
+        finally:
+            self._end_operation(source_request)
 
     async def _process_fsync(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP fsync request"""
@@ -6894,15 +8362,14 @@ class SFTPServerHandler(SFTPHandler):
 
         self.logger.debug1('Received fsync for handle %s', handle.hex())
 
-        file_obj = self._file_handles.get(handle)
+        record = self._get_handle_record(handle, kind='file')
+        request = self._new_request(
+            'fsync', handle=handle, record=record,
+            rights=(SFTP_RIGHT_WRITE,), pkttype=FXP_EXTENDED)
 
-        if file_obj:
-            result = self._server.fsync(file_obj)
-
-            if inspect.isawaitable(result):
-                await result
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+        await self._run_handle_authorized(
+            request, record,
+            lambda: self._server.fsync(record.file_obj))
 
     async def _process_lsetstat(self, packet: SSHPacket) -> None:
         """Process an incoming SFTP lsetstat request"""
@@ -6916,15 +8383,21 @@ class SFTPServerHandler(SFTPHandler):
         self.logger.debug1('Received lsetstat for %s%s',
                            path, hide_empty(attrs))
 
-        result = self._server.lsetstat(path, attrs)
+        request = self._new_request(
+            'lsetstat', path=path, original_path=path,
+            rights=(SFTP_RIGHT_SETSTAT,),
+            pkttype=FXP_EXTENDED, attrs=attrs)
 
-        if inspect.isawaitable(result):
-            await result
+        await self._run_authorized(
+            request, lambda: self._server.lsetstat(path, attrs))
 
     async def _process_limits(self, packet: SSHPacket) -> SFTPLimits:
         """Process an incoming SFTP limits request"""
 
         packet.check_end()
+
+        request = self._new_request('limits', pkttype=FXP_EXTENDED)
+        await self._authorize(request)
 
         nfiles = os.sysconf('SC_OPEN_MAX') - 5 if hasattr(os, 'sysconf') else 0
 
@@ -6947,40 +8420,51 @@ class SFTPServerHandler(SFTPHandler):
                            read_from_offset, read_from_length,
                            write_to_handle.hex(), write_to_offset)
 
-        src = self._file_handles.get(read_from_handle)
-        dst = self._file_handles.get(write_to_handle)
+        src_record = self._get_handle_record(read_from_handle, kind='file')
+        dst_record = self._get_handle_record(write_to_handle, kind='file')
+        read_to_end = read_from_length == 0
 
-        if src and dst:
-            read_to_end = read_from_length == 0
+        while read_to_end or read_from_length:
+            if read_to_end:
+                size = _COPY_DATA_BLOCK_SIZE
+            else:
+                size = min(read_from_length, _COPY_DATA_BLOCK_SIZE)
 
-            while read_to_end or read_from_length:
-                if read_to_end:
-                    size = _COPY_DATA_BLOCK_SIZE
-                else:
-                    size = min(read_from_length, _COPY_DATA_BLOCK_SIZE)
+            read_request = self._new_request(
+                'copy-data', handle=read_from_handle, record=src_record,
+                rights=(SFTP_RIGHT_READ,), pkttype=FXP_EXTENDED,
+                offset=read_from_offset, length=size, role='read')
 
-                data = self._server.read(src, read_from_offset, size)
+            data = await self._run_handle_authorized(
+                read_request, src_record,
+                lambda: cast(MaybeAwait[bytes],
+                             self._server.read(src_record.file_obj,
+                                               read_from_offset, size)))
 
-                if inspect.isawaitable(data):
-                    data = await data
+            data: bytes
 
-                data: bytes
+            if not data:
+                break
 
-                result = self._server.write(dst, write_to_offset, data)
+            write_request = self._new_request(
+                'copy-data', handle=write_to_handle, record=dst_record,
+                rights=(SFTP_RIGHT_WRITE,), pkttype=FXP_EXTENDED,
+                offset=write_to_offset, length=len(data),
+                data_length=len(data), role='write')
 
-                if inspect.isawaitable(result):
-                    await result
+            await self._run_handle_authorized(
+                write_request, dst_record,
+                lambda: self._server.write(dst_record.file_obj,
+                                           write_to_offset, data))
 
-                if len(data) < size:
-                    break
+            if len(data) < size:
+                break
 
-                read_from_offset += size
-                write_to_offset += size
+            read_from_offset += size
+            write_to_offset += size
 
-                if not read_to_end:
-                    read_from_length -= size
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+            if not read_to_end:
+                read_from_length -= size
 
     async def _process_ranges(self, packet: SSHPacket) -> SFTPRanges:
         """Process an incoming sparse file ranges request"""
@@ -6994,9 +8478,16 @@ class SFTPServerHandler(SFTPHandler):
                            'offset %d, length %d', handle.hex(),
                            offset, length)
 
-        file_obj = cast(_SFTPFileObj, self._file_handles.get(handle))
+        record = self._get_handle_record(handle, kind='file')
+        request = self._new_request(
+            'ranges', handle=handle, record=record,
+            rights=(SFTP_RIGHT_READ,), pkttype=FXP_EXTENDED,
+            offset=offset, length=length)
 
-        if file_obj:
+        async def _ranges() -> SFTPRanges:
+            """Return ranges containing data in an open file"""
+
+            file_obj = cast(_SFTPFileObj, record.file_obj)
             count = 0
             result: List[Tuple[int, int]] = []
 
@@ -7011,8 +8502,8 @@ class SFTPServerHandler(SFTPHandler):
                 return SFTPRanges(result, count < _MAX_SPARSE_RANGES)
             else:
                 raise SFTPEOFError
-        else:
-            raise SFTPInvalidHandle('Invalid file handle')
+
+        return await self._run_handle_authorized(request, record, _ranges)
 
     _packet_handlers: Dict[Union[int, bytes], _SFTPPacketHandler] = {
         FXP_OPEN:                     _process_open,
@@ -7190,8 +8681,22 @@ class SFTPServer:
     """
 
     def __init__(self, chan: 'SSHServerChannel',
-                 chroot: Optional[_LocalPath] = None):
+                 chroot: Optional[_LocalPath] = None,
+                 request_authorizer: object = None,
+                 **kwargs: object):
+        if request_authorizer is None:
+            request_authorizer = kwargs.pop('authorizer', None)
+
+        if kwargs:
+            raise TypeError(f'Unexpected arguments: {", ".join(kwargs)}')
+
         self._chan = chan
+        self._request_authorizer = _coerce_authorizer(request_authorizer)
+        self._authorization_generation = 0
+        self._authorization_active = 0
+        self._authorization_idle = asyncio.Event()
+        self._authorization_idle.set()
+        self._sftp_handlers: Set[object] = set()
 
         self._chroot: Optional[bytes]
 
@@ -7199,6 +8704,155 @@ class SFTPServer:
             self._chroot = _from_local_path(_local_realpath(chroot))
         else:
             self._chroot = None
+
+    @property
+    def request_authorizer(self) -> Optional[object]:
+        """The optional authorizer for requests made to this server"""
+
+        return self._request_authorizer
+
+    @request_authorizer.setter
+    def request_authorizer(self, authorizer: object) -> None:
+        """Set the optional authorizer for requests made to this server"""
+
+        self.set_request_authorizer(authorizer)
+
+    @property
+    def authorizer(self) -> Optional[object]:
+        """Alias for request_authorizer"""
+
+        return self._request_authorizer
+
+    @authorizer.setter
+    def authorizer(self, authorizer: object) -> None:
+        """Alias for request_authorizer"""
+
+        self.set_request_authorizer(authorizer)
+
+    def set_request_authorizer(self, authorizer: object) -> None:
+        """Set the optional authorizer for requests made to this server"""
+
+        self._request_authorizer = _coerce_authorizer(authorizer)
+
+        for handler in list(self._sftp_handlers):
+            set_authorizer = getattr(handler, '_set_authorizer', None)
+
+            if set_authorizer:
+                set_authorizer(self._request_authorizer)
+
+    def set_authorizer(self, authorizer: object) -> None:
+        """Alias for set_request_authorizer"""
+
+        self.set_request_authorizer(authorizer)
+
+    def authorize_request(self, request: SFTPRequest) -> bool:
+        """Authorize a parsed request
+
+           This method can be overridden by subclasses. It is only called
+           when no request_authorizer object has been configured.
+        """
+
+        # pylint: disable=unused-argument
+
+        return True
+
+    def authorize(self, request: SFTPRequest) -> bool:
+        """Alias for authorize_request"""
+
+        return self.authorize_request(request)
+
+    @property
+    def policy_generation(self) -> int:
+        """The current authorization policy generation"""
+
+        if self._request_authorizer:
+            generation = getattr(self._request_authorizer, 'generation', None)
+
+            if callable(generation):
+                generation = generation()
+
+            if generation is not None:
+                return cast(int, generation)
+
+        return self._authorization_generation
+
+    @policy_generation.setter
+    def policy_generation(self, generation: int) -> None:
+        """Update the authorization policy generation"""
+
+        if self._request_authorizer:
+            try:
+                self._request_authorizer.generation = generation
+            except (AttributeError, TypeError):
+                pass
+
+        self._authorization_generation = generation
+
+    generation = policy_generation
+
+    def set_policy_generation(self, generation: int) -> None:
+        """Update the authorization policy generation"""
+
+        self.policy_generation = generation
+
+    def _register_sftp_handler(self, handler: object) -> None:
+        """Register an active SFTP handler"""
+
+        self._sftp_handlers.add(handler)
+
+    def _unregister_sftp_handler(self, handler: object) -> None:
+        """Unregister an active SFTP handler"""
+
+        self._sftp_handlers.discard(handler)
+
+    def _operation_started(self) -> None:
+        """Record an operation entering the filesystem"""
+
+        self._authorization_active += 1
+        self._authorization_idle.clear()
+
+    def _operation_finished(self) -> None:
+        """Record a filesystem operation completing"""
+
+        if self._authorization_active:
+            self._authorization_active -= 1
+
+        if not self._authorization_active:
+            self._authorization_idle.set()
+
+    async def wait_authorization_idle(self) -> None:
+        """Wait for operations which entered the filesystem to finish"""
+
+        while self._authorization_active:
+            await self._authorization_idle.wait()
+
+    def revoke_authorization(self) -> object:
+        """Revoke authorization and return an awaitable idle waiter"""
+
+        if self._request_authorizer and \
+                hasattr(self._request_authorizer, 'revoke'):
+            return self._request_authorizer.revoke()
+
+        if self._request_authorizer:
+            generation = getattr(self._request_authorizer, 'generation', None)
+
+            if generation is not None and not callable(generation):
+                try:
+                    self._request_authorizer.generation = generation + 1
+                except (AttributeError, TypeError):
+                    pass
+
+        self._authorization_generation += 1
+
+        if not self._authorization_active:
+            self._authorization_idle.set()
+
+        return _WaitForIdle(self.wait_authorization_idle)
+
+    def revoke(self) -> object:
+        """Alias for revoke_authorization"""
+
+        return self.revoke_authorization()
 
     @property
     def channel(self) -> 'SSHServerChannel':

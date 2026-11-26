@@ -640,6 +640,18 @@ More complex path remapping can be performed by implementing the
 SFTP actions can also be overridden as needed. See the :class:`SFTPServer`
 documentation for the full list of methods to override.
 
+An optional :class:`SFTPRequestAuthorizer` can be supplied with
+``request_authorizer`` when constructing an :class:`SFTPServer`. It is called
+with the parsed operation, session identity, canonical path (or the actual
+object associated with an open handle), requested rights, and the current
+policy generation. Each open handle retains the approval source and maximum
+rights granted at open time, and all later handle operations are authorized
+again. Calling :meth:`revoke_authorization <SFTPServer.revoke_authorization>`
+advances the generation immediately and returns an awaitable which waits for
+operations which have already entered the filesystem to finish. Requests
+which are still waiting for an asynchronous decision at that point are
+rejected rather than publishing a late success.
+
 SCP server
 ----------
 
